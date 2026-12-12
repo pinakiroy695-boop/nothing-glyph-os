@@ -1446,6 +1446,140 @@ var ngmSync = function () {
   ngmP.dur.textContent = ngFmt(dur);
   ngmP.seek.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
   ngmP.seek.setAttribute("aria-valuetext", ngFmt(pos) + " of " + ngFmt(dur));
+  ngmLyrLoad(t);
+};
+
+/* ---- One-line synced lyrics for the mini player ----
+   The app's lyric document isn't exposed to plugins, but its lyrics pipeline
+   is: we ask the app through the `lyrics_fetch` command (same providers,
+   offsets and cache as the Now Playing page) and keep the line on time with an
+   interpolated clock between the coarse position ticks. DOM text only ever
+   goes through textContent. */
+var ngmLyr = { id: "", lines: [], synced: false, idx: -1, shown: null, state: "empty", seq: 0, raw: -1, at: 0, cache: {}, order: [] };
+var ngmLyrTimer = 0;
+
+var ngmInvoke = function (cmd, args) {
+  try {
+    var t = window.__TAURI_INTERNALS__;
+    if (t && typeof t.invoke === "function") return Promise.resolve(t.invoke(cmd, args || {}));
+  } catch (e) {}
+  return Promise.resolve(null);
+};
+
+/* The app's own one-line strip is hidden by the Glyph Mini card, but its text
+   is still readable and makes a good bridge while lyrics resolve. */
+var ngmLyrNative = function () {
+  var root = document.querySelector('[data-lw="mini-player-lyrics"]');
+  var span = root ? root.querySelector("span") : null;
+  var txt = span ? String(span.textContent || "").trim() : "";
+  return txt && txt !== "♪︎" ? txt : "";
+};
+
+var ngmLyrAdopt = function (id, res) {
+  var raw = res && Array.isArray(res.lines) ? res.lines : [];
+  var lines = [];
+  for (var i = 0; i < raw.length; i++) {
+    var l = raw[i] || {};
+    var text = String(l.text || "").trim();
+    if (text) lines.push({ t: Math.max(0, Number(l.timeMs) || 0) / 1000, text: text });
+  }
+  ngmLyr.cache[id] = lines;
+  ngmLyr.order.push(id);
+  if (ngmLyr.order.length > 30) delete ngmLyr.cache[ngmLyr.order.shift()];
+  ngmLyr.lines = lines;
+  ngmLyr.synced = Boolean(res && res.isSynced && lines.length);
+  ngmLyr.idx = -1;
+  ngmLyr.shown = null;
+  ngmLyr.state = lines.length ? "ok" : "empty";
+  ngmLyr.raw = -1;
+};
+
+var ngmLyrLoad = function (t) {
+  var id = t && (t.id || t.title) ? String(t.id || t.title) : "";
+  if (!id || id === ngmLyr.id) return;
+  ngmLyr.id = id;
+  ngmLyr.lines = [];
+  ngmLyr.synced = false;
+  ngmLyr.idx = -1;
+  ngmLyr.shown = null;
+  ngmLyr.state = "loading";
+  ngmLyr.raw = -1;
+  if (ngmLyr.cache[id]) {
+    ngmLyr.lines = ngmLyr.cache[id];
+    ngmLyr.synced = true;
+    ngmLyr.state = ngmLyr.lines.length ? "ok" : "empty";
+    return;
+  }
+  var seq = ++ngmLyr.seq;
+  var dur = 0;
+  try { dur = Math.max(0, Math.round(Number(t.durationSec) || LastWave.player.getDuration() || 0)); } catch (e) {}
+  ngmInvoke("lyrics_fetch", {
+    title: t.title || "",
+    artist: t.artist || (t.artists || []).join(", "),
+    album: t.album || "",
+    durationSeconds: dur > 0 ? dur : null,
+    forceRefresh: false,
+    wordByWord: false,
+    videoId: t.videoId || null,
+    preferredProviderId: "auto",
+    excludeProviderIds: [],
+    trackId: t.id ? String(t.id) : null,
+    requestId: "ng-mini-" + id + "-" + Date.now()
+  }).then(function (res) {
+    if (seq !== ngmLyr.seq) return;
+    if (!res) { ngmLyr.state = "empty"; return; }
+    ngmLyrAdopt(id, res);
+  }).catch(function () {
+    if (seq !== ngmLyr.seq) return;
+    ngmLyr.state = "empty";
+  });
+};
+
+var ngmLyrPaint = function () {
+  if (!ngmP || !ngmP.lyric || !ngmP.lyricT) return;
+  var line = ngmLyr.idx >= 0 ? ngmLyr.lines[ngmLyr.idx] : null;
+  var txt = line ? line.text : ngmLyrNative();
+  if (txt === ngmLyr.shown) return;
+  ngmLyr.shown = txt;
+  ngmP.lyric.dataset.state = txt ? "ok" : "empty";
+  ngmP.lyricT.textContent = txt;
+  if (txt) {
+    ngmP.lyric.classList.remove("is-swap");
+    void ngmP.lyric.offsetWidth;
+    ngmP.lyric.classList.add("is-swap");
+  }
+};
+
+var ngmLyrTick = function () {
+  if (!ngmEl || !ngmEl.isConnected) return;
+  var pos = 0;
+  var playing = false;
+  try {
+    pos = LastWave.player.getPosition() || 0;
+    playing = Boolean(LastWave.player.isPlaying());
+  } catch (e) {}
+  var now = performance.now();
+  if (pos !== ngmLyr.raw) { ngmLyr.raw = pos; ngmLyr.at = now; }
+  var est = pos + (playing ? Math.min(1.5, (now - ngmLyr.at) / 1000) : 0);
+  if (!ngmLyr.lines.length) {
+    ngmLyr.idx = -1;
+    ngmLyrPaint();
+    return;
+  }
+  var idx = -1;
+  if (ngmLyr.synced) {
+    for (var i = 0; i < ngmLyr.lines.length; i++) {
+      var lt = ngmLyr.lines[i].t;
+      if (lt <= est + 0.1) idx = i;
+      else break;
+    }
+  } else {
+    idx = Math.floor(Math.max(0, est) / 5000) % ngmLyr.lines.length;
+  }
+  if (idx !== ngmLyr.idx) {
+    ngmLyr.idx = idx;
+    ngmLyrPaint();
+  }
 };
 
 var ngmMount = function () {
@@ -1487,6 +1621,7 @@ var ngmMount = function () {
     '<button type="button" class="ngm-btn ngm-play" data-ngm="play" aria-label="Play">' + NG_ICONS.play + "</button>" +
     '<button type="button" class="ngm-btn" data-ngm="next" aria-label="Next track">' + NG_ICONS.next + "</button>" +
     '<button type="button" class="ngm-btn ngm-like" data-ngm="like" aria-label="Like track" aria-pressed="false">' + NG_ICONS.heart + "</button>" +
+    '<div class="ngm-lyric" data-state="empty"><span class="ngm-lyric-t"></span></div>' +
     "</div></div></div>";
 
   document.body.appendChild(el);
@@ -1495,6 +1630,8 @@ var ngmMount = function () {
   ngmP = {
     title: el.querySelector(".ngm-title"),
     artist: el.querySelector(".ngm-artist"),
+    lyric: el.querySelector(".ngm-lyric"),
+    lyricT: el.querySelector(".ngm-lyric-t"),
     art: el.querySelector(".ngm-art"),
     img: el.querySelector(".ngm-art img"),
     seek: el.querySelector(".ngm-seek"),
@@ -1566,6 +1703,8 @@ var ngmMount = function () {
 
   ngmArtUrl = "";
   ngmPlaying = null;
+  ngmLyr.shown = null;
+  ngmLyr.idx = -1;
   ngmSync();
 };
 
@@ -1574,6 +1713,7 @@ ngmLoop = setInterval(function () {
   ngmMount();
   ngmSync();
 }, 600);
+ngmLyrTimer = setInterval(ngmLyrTick, 200);
 
 ["trackChange", "playState", "progress"].forEach(function (ev) {
   try {
@@ -1587,6 +1727,11 @@ ngCleanups.push(function () {
     clearInterval(ngmLoop);
     ngmLoop = 0;
   }
+  if (ngmLyrTimer) {
+    clearInterval(ngmLyrTimer);
+    ngmLyrTimer = 0;
+  }
+  ngmLyr.seq++;
   while (ngmOffs.length) {
     var off = ngmOffs.pop();
     try { if (typeof off === "function") off(); } catch (e) {}
